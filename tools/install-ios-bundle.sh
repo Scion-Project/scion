@@ -10,11 +10,11 @@
 #   2. installs or updates the app (adb install -r: an existing install keeps its data; one signed with
 #      another key is left as it is);
 #   3. grants the two VM permissions;
-#   4. sets the one global setting Android's custom-VM API needs
+#   4. sets the one global setting Android's custom-VM API and the AVF display need
 #      (hidden_api_blacklist_exemptions, docs/PHONE-QUICKSTART.md; undo:
 #      adb shell settings delete global hidden_api_blacklist_exemptions);
 #   5. copies the VM's files into the app's files/ios165 through run-as, checking each by sha256;
-#   6. registers the folder as the install "iOS 16.5 (AVF)".
+#   6. registers the folder as the install "iOS 16.5 (AVF)", with the Experimental AVF display on.
 # It never touches files/vm, an existing VM's folder or its data, and stops if a VM of the app is running.
 # Needs: adb, python3, a Pixel with pKVM (Pixel 8 or newer) and USB debugging on.
 set -euo pipefail
@@ -23,7 +23,10 @@ PKG=io.github.dylanneve1.iosonpixel
 ADB=(adb)
 [ $# -ge 1 ] && ADB=(adb -s "$1")
 DIR=files/ios165
-EXEMPT='Landroid/system/virtualmachine/VirtualMachineCustomImageConfig,Landroid/system/virtualmachine/VirtualMachineConfig$Builder;->setCustomImageConfig('
+# The custom-VM API's two prefixes (AvfApi.EXEMPTIONS) and the display's two (ScfbIo.EXEMPTIONS): the install is registered
+# with the Experimental AVF display on, and with the first two alone the VM boots with its console only, no screen or touch.
+# (The Network setting's prefix, AvfApi.NETWORK_EXEMPTIONS, is not set: Network stays off unless turned on in the app.)
+EXEMPT='Landroid/system/virtualmachine/VirtualMachineCustomImageConfig,Landroid/system/virtualmachine/VirtualMachineConfig$Builder;->setCustomImageConfig(,Landroid/system/virtualmachine/VirtualizationService;,Landroid/system/virtualizationservice/'
 sh_() { "${ADB[@]}" shell "$@"; }
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
@@ -43,7 +46,13 @@ fi
 echo "== the app"
 # A phone whose Scion is signed with another key (built on another computer) refuses this one: that app is
 # kept as it is, with its data (never uninstalled here), and only the VM's files are added to it.
-if ! out=$("${ADB[@]}" install -r scion.apk 2>&1); then
+# No scion.apk next to this script (a VM folder from scion-kernel's avf/scion/mk-vm.sh, which builds no app): the app
+# already on the phone is used, as it is.
+if [ ! -f scion.apk ]; then
+	sh_ pm path "$PKG" 2>/dev/null | grep -q '^package:' ||
+		{ echo "no scion.apk here and Scion is not installed on the phone: put the app next to this script as scion.apk" >&2; exit 1; }
+	echo "   no scion.apk here: using the Scion already installed"
+elif ! out=$("${ADB[@]}" install -r scion.apk 2>&1); then
 	case "$out" in
 	*UPDATE_INCOMPATIBLE*|*signatures*do*not*match*)
 		echo "   the installed Scion is signed with another key: keeping it and its data, adding only the VM" ;;
@@ -52,7 +61,11 @@ if ! out=$("${ADB[@]}" install -r scion.apk 2>&1); then
 fi
 sh_ pm grant "$PKG" android.permission.MANAGE_VIRTUAL_MACHINE
 sh_ pm grant "$PKG" android.permission.USE_CUSTOM_VIRTUAL_MACHINE
-sh_ settings put global hidden_api_blacklist_exemptions "\"$EXEMPT\""
+# Single quotes for the phone's shell: in double quotes it expands "$Builder" to nothing, and the setter's prefix
+# ("...VirtualMachineConfig;->setCustomImageConfig(") then matches nothing. Read back: it must be exactly this list.
+sh_ settings put global hidden_api_blacklist_exemptions "'$EXEMPT'"
+got=$(sh_ settings get global hidden_api_blacklist_exemptions | tr -d '\r')
+[ "$got" = "$EXEMPT" ] || { echo "the custom-VM setting reads back as '$got', not '$EXEMPT'" >&2; exit 1; }
 # once, so that it makes its folders and its list of installs
 sh_ am start -n "$PKG/.MainActivity" >/dev/null
 sleep 6
